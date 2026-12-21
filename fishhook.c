@@ -8,8 +8,7 @@
 #include <mach/mach.h>
 #include <mach/vm_map.h>
 #include <stdint.h>
-
-struct rebind { const char *name; void *replacement; void **replaced; };
+#include "fishhook.h"
 
 static int make_page_writable(void *addr, size_t len) {
     vm_address_t page = (vm_address_t)addr & ~(vm_page_size - 1);
@@ -22,7 +21,7 @@ static int make_page_writable(void *addr, size_t len) {
     return (kr == KERN_SUCCESS);
 }
 
-static int fishhook_rebind(struct rebind *r, int n) {
+static int fishhook_rebind(struct rebinding *r, int n) {
     uint32_t nimg = _dyld_image_count();
     for (uint32_t img = 0; img < nimg; img++) {
         const char *name = _dyld_get_image_name(img);
@@ -80,4 +79,8 @@ static int fishhook_rebind(struct rebind *r, int n) {
     return 0;
 }
 
-void fishhook_apply(struct rebind *r, int n) { fishhook_rebind(r, n); }
+int rebind_symbols(struct rebinding rebindings[], size_t rebindings_nel) {
+    return fishhook_rebind(rebindings, (int)rebindings_nel);
+}
+
+void fishhook_apply(struct rebinding *r, int n) { fishhook_rebind(r, n); }
