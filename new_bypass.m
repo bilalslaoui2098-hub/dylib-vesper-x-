@@ -14,8 +14,11 @@
 #import <stdio.h>
 #import <stdint.h>
 #import <errno.h>
+#import <strings.h>
+#import <sys/syscall.h>
 #import <dlfcn.h>
 #import <pthread.h>
+#import <stdarg.h>
 #import <mach/mach.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
@@ -33,6 +36,7 @@ extern int ptrace(int request, pid_t pid, caddr_t addr, int data);
 // ---------- original function pointers (fishhook fills these) ----------
 static int      (*orig_stat)(const char *, struct stat *) = NULL;
 static int      (*orig_lstat)(const char *, struct stat *) = NULL;
+static int      (*orig_fstat)(int, struct stat *) = NULL;
 static int      (*orig_fstatat)(int, const char *, struct stat *, int) = NULL;
 static int      (*orig_stat64)(const char *, void *) = NULL;
 static int      (*orig_lstat64)(const char *, void *) = NULL;
@@ -44,6 +48,10 @@ static int      (*orig_open)(const char *, int, mode_t) = NULL;
 static int      (*orig_openat)(int, const char *, int, mode_t) = NULL;
 static int      (*orig_open_dprotected_np)(const char *, int, mode_t, int, int) = NULL;
 static FILE    *(*orig_fopen)(const char *, const char *) = NULL;
+static int      (*orig_fclose)(FILE *) = NULL;
+static int      (*orig_close)(int) = NULL;
+static long     (*orig_syscall)(long, ...) = NULL;
+static char    *(*orig_getenv)(const char *) = NULL;
 static FILE    *(*orig_freopen)(const char *, const char *, FILE *) = NULL;
 static int      (*orig_fcntl)(int, int, void *) = NULL;
 static DIR     *(*orig_opendir)(const char *) = NULL;
@@ -69,6 +77,8 @@ static intptr_t (*orig_dyld_get_image_vmaddr_slide)(uint32_t) = NULL;
 static int      (*orig_dladdr)(const void *, Dl_info *) = NULL;
 static void    *(*orig_dlopen)(const char *, int) = NULL;
 static void    *(*orig_dlsym)(void *, const char *) = NULL;
+static void     (*orig_dyld_register_add)(void (*)(const struct mach_header *, intptr_t)) = NULL;
+static void     (*orig_dyld_register_remove)(void (*)(const struct mach_header *, intptr_t)) = NULL;
 static kern_return_t (*orig_vm_read_overwrite)(vm_map_read_t, vm_address_t, vm_size_t, vm_address_t, vm_size_t *) = NULL;
 static kern_return_t (*orig_mach_vm_read_overwrite)(vm_map_read_t, uint64_t, uint64_t, uint64_t, uint64_t *) = NULL;
 static kern_return_t (*orig_vm_read)(vm_map_t, vm_address_t, vm_size_t, vm_offset_t *, mach_msg_type_number_t *) = NULL;
@@ -202,6 +212,9 @@ static int is_hidden_dirent(const char *n) {
 // cleanly instead of jumping to NULL.
 static int stub_stat(const char *p, struct stat *b) { if (is_jb_path(p)) { errno = ENOENT; return -1; } return orig_stat ? orig_stat(p, b) : -1; }
 static int stub_lstat(const char *p, struct stat *b) { if (is_jb_path(p)) { errno = ENOENT; return -1; } return orig_lstat ? orig_lstat(p, b) : -1; }
+static int stub_fstat(int fd, struct stat *b) { return orig_fstat ? orig_fstat(fd, b) : -1; }
+static int stub_close(int fd) { return orig_close ? orig_close(fd) : 0; }
+static int stub_fclose(FILE *f) { return orig_fclose ? orig_fclose(f) : 0; }
 static int stub_fstatat(int d, const char *p, struct stat *b, int f) { if (is_jb_path(p)) { errno = ENOENT; return -1; } return orig_fstatat ? orig_fstatat(d, p, b, f) : -1; }
 static int stub_stat64(const char *p, void *b) { if (is_jb_path(p)) { errno = ENOENT; return -1; } return orig_stat64 ? orig_stat64(p, b) : -1; }
 static int stub_lstat64(const char *p, void *b) { if (is_jb_path(p)) { errno = ENOENT; return -1; } return orig_lstat64 ? orig_lstat64(p, b) : -1; }
@@ -275,10 +288,38 @@ static int stub_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void
 
 static int stub_task_info(task_name_t t, task_flavor_t f, task_info_t i, mach_msg_type_number_t *c) {
     if (f == TASK_DYLD_INFO && i) {
-        memset(i, 0, sizeof(struct task_dyld_info));
+        size_t cap = c ? (size_t)*c * sizeof(integer_t) : 0;
+        size_t n = sizeof(struct task_dyld_info);
+        if (cap < n) n = cap;
+        if (n) memset(i, 0, n);
+        if (c) *c = (mach_msg_type_number_t)(sizeof(struct task_dyld_info) / sizeof(integer_t));
         return KERN_SUCCESS;
     }
     return orig_task_info ? orig_task_info(t, f, i, c) : KERN_FAILURE;
+}
+
+// Hide jailbreak / hook related variables from getenv.
+static char *stub_getenv(const char *name) {
+    if (name) {
+        if (strncmp(name, "DYLD_", 5) == 0) return NULL;
+        if (strstr(name, "JAIL") || strstr(name, "Jail") || strstr(name, "SUBSTRATE") ||
+            strstr(name, "SUBSTITUTE") || strstr(name, "ELLEKIT") || strstr(name, "FRIDA") ||
+            strstr(name, "JB_") || strcasecmp(name, "jbroot") == 0 || strcasecmp(name, "jbrand") == 0) return NULL;
+    }
+    return orig_getenv ? orig_getenv(name) : NULL;
+}
+
+// Intercept direct syscall() calls (ptrace deny-attach, traced flag).
+static long stub_syscall(long number, ...) {
+    va_list ap;
+    va_start(ap, number);
+    long a1 = va_arg(ap, long), a2 = va_arg(ap, long), a3 = va_arg(ap, long), a4 = va_arg(ap, long);
+    long a5 = va_arg(ap, long), a6 = va_arg(ap, long), a7 = va_arg(ap, long), a8 = va_arg(ap, long);
+    va_end(ap);
+#ifdef SYS_ptrace
+    if (number == SYS_ptrace && a1 == PT_DENY_ATTACH) return 0;
+#endif
+    return orig_syscall ? orig_syscall(number, a1, a2, a3, a4, a5, a6, a7, a8) : -1;
 }
 
 static pid_t stub_getppid(void) { return 1; }
@@ -297,15 +338,16 @@ static const uint8_t g_clean_sha256[32] = {
     0xA4, 0x53, 0x49, 0x8E, 0xE0, 0x6F, 0xD7, 0xB8
 };
 
+// Only spoof hashes of the whole UnityFramework image, not small buffers
+// that happen to live in the image.
 static int is_uf_data(const void *data, CC_LONG len) {
     if (!data) return 0;
+    if ((int64_t)len < 100000000LL || (int64_t)len > 260000000LL) return 0;
+    uint32_t magic = 0;
+    memcpy(&magic, data, sizeof(magic));
+    if (magic == 0xFEEDFACF || magic == 0xCFFAEDFE) return 1;
     Dl_info info;
     if (dladdr(data, &info) && info.dli_fname && strstr(info.dli_fname, "UnityFramework")) return 1;
-    if ((int64_t)len >= 200000000LL && (int64_t)len <= 215000000LL) {
-        uint32_t magic = 0;
-        memcpy(&magic, data, sizeof(magic));
-        if (magic == 0xFEEDFACF || magic == 0xCFFAEDFE) return 1;
-    }
     return 0;
 }
 
@@ -348,7 +390,28 @@ static int stub_dladdr(const void *addr, Dl_info *info) {
 static int is_hidden_name(const char *p) {
     if (!p) return 0;
     if (g_self_path[0] && strcmp(p, g_self_path) == 0) return 1;
-    return strstr(p, "bypass") || strstr(p, "Fluorite") || strstr(p, "vesper");
+    return strstr(p, "bypass") || strstr(p, "Bypass") || strstr(p, "Fluorite") ||
+           strstr(p, "vesper") || strstr(p, "MSHook") || strstr(p, "Dobby") ||
+           strstr(p, "SubHook") || strstr(p, "Substitute") || strstr(p, "ellekit") ||
+           strstr(p, "libhooker") || strstr(p, "substrate") || strstr(p, "libsubstrate");
+}
+
+// Same hiding as Fluorite: block dlsym/dlopen lookups of hook libraries.
+static void *stub_dlopen(const char *p, int f) {
+    if (is_hidden_name(p)) { errno = ENOENT; return NULL; }
+    return orig_dlopen ? orig_dlopen(p, f) : NULL;
+}
+static void *stub_dlsym(void *h, const char *s) {
+    if (s && (strstr(s, "MSHook") || strstr(s, "Dobby") || strstr(s, "SubHook") ||
+              strstr(s, "Substitute") || strstr(s, "bypass") || strstr(s, "Bypass") ||
+              strstr(s, "Fluorite") || strstr(s, "vesper"))) return NULL;
+    return orig_dlsym ? orig_dlsym(h, s) : NULL;
+}
+static void stub_dyld_register_add(void (*cb)(const struct mach_header *, intptr_t)) {
+    if (orig_dyld_register_add) orig_dyld_register_add(cb);
+}
+static void stub_dyld_register_remove(void (*cb)(const struct mach_header *, intptr_t)) {
+    if (orig_dyld_register_remove) orig_dyld_register_remove(cb);
 }
 
 static kern_return_t stub_vm_read_overwrite(vm_map_read_t t, vm_address_t a, vm_size_t s, vm_address_t d, vm_size_t *o) {
@@ -362,6 +425,13 @@ static kern_return_t stub_mach_vm_read_overwrite(vm_map_read_t t, uint64_t a, ui
 static kern_return_t stub_vm_read(vm_map_t t, vm_address_t a, vm_size_t s, vm_offset_t *d, mach_msg_type_number_t *c) {
     if (is_self_addr((const void *)a)) return KERN_FAILURE;
     return orig_vm_read ? orig_vm_read(t, a, s, d, c) : KERN_FAILURE;
+}
+
+static IMP stub_method_getImplementation(Method m) {
+    return orig_method_getImplementation ? orig_method_getImplementation(m) : NULL;
+}
+static IMP stub_class_getMethodImplementation(Class c, SEL s) {
+    return orig_class_getMethodImplementation ? orig_class_getMethodImplementation(c, s) : NULL;
 }
 
 static const char **stub_objc_copyImageNames(uint32_t *outCount) {
@@ -390,6 +460,11 @@ static void install_rebinds(void) {
     struct rebinding rebinds[] = {
         { "stat",        (void *)stub_stat,        (void **)&orig_stat },
         { "lstat",       (void *)stub_lstat,       (void **)&orig_lstat },
+        { "fstat",       (void *)stub_fstat,       (void **)&orig_fstat },
+        { "close",       (void *)stub_close,       (void **)&orig_close },
+        { "fclose",      (void *)stub_fclose,      (void **)&orig_fclose },
+        { "getenv",      (void *)stub_getenv,      (void **)&orig_getenv },
+        { "syscall",     (void *)stub_syscall,     (void **)&orig_syscall },
         { "fstatat",     (void *)stub_fstatat,     (void **)&orig_fstatat },
         { "stat64",      (void *)stub_stat64,      (void **)&orig_stat64 },
         { "lstat64",     (void *)stub_lstat64,     (void **)&orig_lstat64 },
@@ -399,7 +474,6 @@ static void install_rebinds(void) {
         { "faccessat",   (void *)stub_faccessat,   (void **)&orig_faccessat },
         { "open",        (void *)stub_open,        (void **)&orig_open },
         { "openat",      (void *)stub_openat,      (void **)&orig_openat },
-        { "open_dprotected_np", (void *)stub_open_dprotected_np, (void **)&orig_open_dprotected_np },
         { "fopen",       (void *)stub_fopen,       (void **)&orig_fopen },
         { "freopen",     (void *)stub_freopen,     (void **)&orig_freopen },
         { "fcntl",       (void *)stub_fcntl,       (void **)&orig_fcntl },
@@ -416,6 +490,7 @@ static void install_rebinds(void) {
         { "sysctl",      (void *)stub_sysctl,      (void **)&orig_sysctl },
         { "__sysctl",    (void *)stub_sysctl,      (void **)&orig_sysctl },
         { "sysctlbyname",(void *)stub_sysctlbyname,(void **)&orig_sysctlbyname },
+        { "open_dprotected_np", (void *)stub_open_dprotected_np, (void **)&orig_open_dprotected_np },
         { "task_info",   (void *)stub_task_info,   (void **)&orig_task_info },
         { "getppid",     (void *)stub_getppid,     (void **)&orig_getppid },
         { "fork",        (void *)stub_fork,        (void **)&orig_fork },
@@ -426,6 +501,12 @@ static void install_rebinds(void) {
         { "_dyld_get_image_header", (void *)stub_dyld_get_image_header, (void **)&orig_dyld_get_image_header },
         { "_dyld_get_image_vmaddr_slide", (void *)stub_dyld_get_image_vmaddr_slide, (void **)&orig_dyld_get_image_vmaddr_slide },
         { "dladdr",      (void *)stub_dladdr,      (void **)&orig_dladdr },
+        { "dlopen",      (void *)stub_dlopen,      (void **)&orig_dlopen },
+        { "dlsym",       (void *)stub_dlsym,       (void **)&orig_dlsym },
+        { "_dyld_register_func_for_add_image", (void *)stub_dyld_register_add, (void **)&orig_dyld_register_add },
+        { "_dyld_register_func_for_remove_image", (void *)stub_dyld_register_remove, (void **)&orig_dyld_register_remove },
+        { "method_getImplementation", (void *)stub_method_getImplementation, (void **)&orig_method_getImplementation },
+        { "class_getMethodImplementation", (void *)stub_class_getMethodImplementation, (void **)&orig_class_getMethodImplementation },
         { "vm_read_overwrite", (void *)stub_vm_read_overwrite, (void **)&orig_vm_read_overwrite },
         { "mach_vm_read_overwrite", (void *)stub_mach_vm_read_overwrite, (void **)&orig_mach_vm_read_overwrite },
         { "vm_read",     (void *)stub_vm_read,     (void **)&orig_vm_read },

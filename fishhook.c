@@ -140,7 +140,11 @@ static int rebind_classic(struct symtab_command *symtab, struct dysymtab_command
             if (strcmp(seg->segname, "__DATA") == 0 || strcmp(seg->segname, "__DATA_CONST") == 0) {
                 struct section_64 *sec = (struct section_64 *)(seg + 1);
                 for (uint32_t s = 0; s < seg->nsects; s++, sec++) {
-                    if (!(sec->flags & (S_LAZY_SYMBOL_POINTERS | S_NON_LAZY_SYMBOL_POINTERS))) continue;
+                    // Compare the exact section type. A bitmask test here also
+                    // matches __thread_vars / init-func sections and corrupts
+                    // TLS descriptors (crash in _tlv_get_addr at startup).
+                    uint32_t stype = sec->flags & SECTION_TYPE;
+                    if (stype != S_LAZY_SYMBOL_POINTERS && stype != S_NON_LAZY_SYMBOL_POINTERS) continue;
                     if (sec->addr < seg->vmaddr) continue;
                     if (sec->addr + sec->size > seg->vmaddr + seg->vmsize) continue;
                     size_t count = sec->size / sizeof(void *);
