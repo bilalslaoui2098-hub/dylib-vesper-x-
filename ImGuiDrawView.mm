@@ -1,6 +1,5 @@
 #import "Esp/ImGuiDrawView.h"
 #include <Metal/Metal.h>
-#include "hook/hook.h"
 #include <MetalKit/MetalKit.h>
 #include <Foundation/Foundation.h>
 #define ICON_FA_COG u8"???"
@@ -210,3 +209,4 @@ bool antiban(void* instance) {
 }
 
 @end
+

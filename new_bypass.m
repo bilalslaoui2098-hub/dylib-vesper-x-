@@ -4,7 +4,11 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <sys/sysctl.h>
-#import <sys/ptrace.h>
+#import <sys/types.h>
+#ifndef PT_DENY_ATTACH
+#define PT_DENY_ATTACH 31
+#endif
+extern int ptrace(int request, pid_t pid, caddr_t addr, int data);
 #import <sys/stat.h>
 #import <sys/fcntl.h>
 #import <dirent.h>
@@ -246,3 +250,4 @@ void newbypass_install(void) {
     cache_self_image();
     install_rebinds();
 }
+
