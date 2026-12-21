@@ -89,13 +89,6 @@ bool hook(void *address[], void *function[], int count) {
         uintptr_t func = (uintptr_t)function[i];
         if (!addr || !func || hook_count >= MAX_HOOKS) return false;
 
-        // Never hook the same address twice (loadView can run again).
-        bool already = false;
-        for (int k = 0; k < hook_count; k++) {
-            if (hooks[k].address == addr) { already = true; break; }
-        }
-        if (already) continue;
-
         if (!rmem(addr, hooks[hook_count].original_bytes, 16)) return false;
         hooks[hook_count].original_size = 16;
         hooks[hook_count].address = addr;
