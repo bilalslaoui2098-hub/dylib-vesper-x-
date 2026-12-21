@@ -1,0 +1,68 @@
+name: Build vesper (macOS)
+
+env:
+  GIT_HTTP_LOW_SPEED_LIMIT: '0'
+  GIT_HTTP_LOW_SPEED_TIME: '999999'
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - name: Git transport tuning (TLS fix)
+        run: |
+          git config --global http.version HTTP/1.1
+          git config --global http.postBuffer 524288000
+          git config --global http.lowSpeedLimit 0
+          git config --global http.lowSpeedTime 999999
+
+      - uses: actions/checkout@v4
+
+      - name: Show Xcode version
+        run: |
+          xcodebuild -version
+          sdk_path=$(xcrun --sdk iphoneos --show-sdk-path)
+          echo "SDK: $sdk_path"
+
+      - name: Test build configuration
+        run: |
+          bash tests/test_ios_build_config.sh
+
+      - name: Configure CMake
+        run: |
+          cmake -S . -B build \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_ARCHITECTURES="arm64" \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET="15.0" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_SYSROOT="$(xcrun --sdk iphoneos --show-sdk-path)"
+
+      - name: Build bypass-x
+        run: |
+          set -o pipefail
+          cmake --build build -j"$(sysctl -n hw.ncpu)" --config Release 2>&1 | tee build.log
+
+      - name: Report build errors
+        if: failure()
+        run: |
+          if [ -f build.log ]; then
+            grep -nE " error: |fatal error:|Undefined symbols|ld: |clang: error|CMake Error|could not" build.log | head -40 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+          fi
+
+      - name: List artifacts
+        run: |
+          ls -la build/libbypass-x.dylib
+          file build/libbypass-x.dylib
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bypass-x-macos
+          path: |
+            build/libbypass-x.dylib
+
