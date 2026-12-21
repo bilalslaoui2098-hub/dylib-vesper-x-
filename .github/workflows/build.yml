@@ -56,15 +56,22 @@ jobs:
             done
           fi
 
+      - name: Package rootless .deb
+        run: |
+          bash scripts/package_deb.sh build/libbypass-x.dylib
+
       - name: List artifacts
         run: |
           ls -la build/libbypass-x.dylib
           file build/libbypass-x.dylib
+          ls -la build/bypass-x-rootless.deb
+          file build/bypass-x-rootless.deb
 
       - uses: actions/upload-artifact@v4
         with:
           name: bypass-x-macos
           path: |
             build/libbypass-x.dylib
+            build/bypass-x-rootless.deb
 
 
