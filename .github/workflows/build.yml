@@ -28,6 +28,10 @@ jobs:
           sdk_path=$(xcrun --sdk iphoneos --show-sdk-path)
           echo "SDK: $sdk_path"
 
+      - name: Test build configuration
+        run: |
+          bash tests/test_ios_build_config.sh
+
       
       - name: Configure CMake
         run: |

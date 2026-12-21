@@ -5,6 +5,7 @@
 #import "Hosts/hookURL.h"
 #import "Hosts/EtcHostsURLProtocol.h"
 #import "Hosts/NSObject+URL.h"
+#include "hook/hook.h"
 #import "Helper/Vector3.h"
 #import "Helper/Vector2.h"
 #import "Helper/Quaternion.h"

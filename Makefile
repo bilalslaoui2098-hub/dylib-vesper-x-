@@ -31,7 +31,9 @@ DARK_FILES = \
     IMGUI/imgui_draw.cpp \
     IMGUI/imgui_tables.cpp \
     IMGUI/imgui_widgets.cpp \
-    IMGUI/imgui_impl_metal.mm
+    IMGUI/imgui_impl_metal.mm \
+    hook/hook.c \
+    hook/mach_excServer.c
 DARK_CFLAGS = -fobjc-arc \
 -Wall \
 -Wno-deprecated-declarations \
@@ -59,6 +61,8 @@ SystemConfiguration \
 GameController \
 Metal \
 MetalKit
+
+DARK_LDFLAGS += -L$(THEOS)/lib -lJRMemory
 
 include $(THEOS)/makefiles/tweak.mk
 
