@@ -2,6 +2,7 @@
 #define FISHHOOK_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -14,6 +15,7 @@ struct rebinding {
 };
 
 int rebind_symbols(struct rebinding rebindings[], size_t rebindings_nel);
+int rebind_symbols_image(void *header, intptr_t slide, struct rebinding rebindings[], size_t rebindings_nel);
 void fishhook_apply(struct rebinding *r, int n);
 
 #ifdef __cplusplus

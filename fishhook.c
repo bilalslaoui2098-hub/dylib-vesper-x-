@@ -10,6 +10,13 @@
 #include <stdint.h>
 #include "fishhook.h"
 
+#ifndef INDIRECT_SYMBOL_LOCAL
+#define INDIRECT_SYMBOL_LOCAL 0x80000000
+#endif
+#ifndef INDIRECT_SYMBOL_ABS
+#define INDIRECT_SYMBOL_ABS 0x40000000
+#endif
+
 static int make_page_writable(void *addr, size_t len) {
     vm_address_t page = (vm_address_t)addr & ~(vm_page_size - 1);
     vm_size_t map_len = ((vm_address_t)addr + len - page + vm_page_size - 1) & ~(vm_page_size - 1);
@@ -21,66 +28,104 @@ static int make_page_writable(void *addr, size_t len) {
     return (kr == KERN_SUCCESS);
 }
 
-static int fishhook_rebind(struct rebinding *r, int n) {
-    uint32_t nimg = _dyld_image_count();
-    for (uint32_t img = 0; img < nimg; img++) {
-        const char *name = _dyld_get_image_name(img);
-        if (!name || !strstr(name, "UnityFramework")) continue;
-        struct mach_header_64 *mh = (struct mach_header_64 *)_dyld_get_image_header(img);
-        if (!mh) continue;
+static int is_system_image(const char *name) {
+    if (!name) return 1;
+    if (strncmp(name, "/usr/lib/", 9) == 0) return 1;
+    if (strncmp(name, "/System/Library/", 16) == 0) return 1;
+    return 0;
+}
 
-        struct symtab_command *symtab = NULL;
-        struct dysymtab_command *dysym = NULL;
-        struct load_command *lc = (struct load_command *)(mh + 1);
-        for (uint32_t i = 0; i < mh->ncmds; i++) {
-            if (lc->cmd == LC_SYMTAB) symtab = (struct symtab_command *)lc;
-            else if (lc->cmd == LC_DYSYMTAB) dysym = (struct dysymtab_command *)lc;
-            lc = (struct load_command *)((uintptr_t)lc + lc->cmdsize);
+static int rebind_one_image(const struct mach_header *header, struct rebinding *r, int n) {
+    if (!header || !r || n <= 0) return 0;
+    const struct mach_header_64 *mh = (const struct mach_header_64 *)header;
+    if (mh->magic != MH_MAGIC_64) return 0;
+
+    struct symtab_command *symtab = NULL;
+    struct dysymtab_command *dysym = NULL;
+    struct segment_command_64 *linkedit = NULL;
+    struct segment_command_64 *text_seg = NULL;
+
+    const struct load_command *lc = (const struct load_command *)(mh + 1);
+    for (uint32_t i = 0; i < mh->ncmds; i++) {
+        if (lc->cmdsize == 0) break;
+        if (lc->cmd == LC_SYMTAB) symtab = (struct symtab_command *)lc;
+        else if (lc->cmd == LC_DYSYMTAB) dysym = (struct dysymtab_command *)lc;
+        else if (lc->cmd == LC_SEGMENT_64) {
+            struct segment_command_64 *seg = (struct segment_command_64 *)lc;
+            if (strcmp(seg->segname, "__LINKEDIT") == 0) linkedit = seg;
+            else if (strcmp(seg->segname, "__TEXT") == 0) text_seg = seg;
         }
-        if (!symtab || !dysym) continue;
+        lc = (const struct load_command *)((uintptr_t)lc + lc->cmdsize);
+    }
+    if (!symtab || !dysym || !linkedit || !text_seg) return 0;
+    if (symtab->nsyms == 0 || symtab->strsize == 0 || dysym->nindirectsyms == 0) return 0;
 
-        // mh is ALREADY slid - do NOT add slide again
-        struct nlist_64 *nl = (struct nlist_64 *)((uintptr_t)mh + symtab->symoff);
-        char *str = (char *)((uintptr_t)mh + symtab->stroff);
-        uint32_t *indirects = (uint32_t *)((uintptr_t)mh + dysym->indirectsymoff);
+    // Slide from the in-memory __TEXT segment, then correct file offsets into
+    // __LINKEDIT using the segment's vmaddr/fileoff mapping.
+    intptr_t slide = (intptr_t)((uintptr_t)mh - (uintptr_t)text_seg->vmaddr);
+    uintptr_t linkedit_base = (uintptr_t)slide + (uintptr_t)linkedit->vmaddr - (uintptr_t)linkedit->fileoff;
+    struct nlist_64 *nl = (struct nlist_64 *)(linkedit_base + symtab->symoff);
+    char *str = (char *)(linkedit_base + symtab->stroff);
+    uint32_t *indirects = (uint32_t *)(linkedit_base + dysym->indirectsymoff);
 
-        struct load_command *lc2 = (struct load_command *)(mh + 1);
-        for (uint32_t k = 0; k < mh->ncmds; k++) {
-            if (lc2->cmd == LC_SEGMENT_64) {
-                struct segment_command_64 *seg = (struct segment_command_64 *)lc2;
-                if (!strcmp(seg->segname, "__DATA") || !strcmp(seg->segname, "__DATA_CONST")) {
-                    struct section_64 *sec = (struct section_64 *)(seg + 1);
-                    for (uint32_t s = 0; s < seg->nsects; s++) {
-                        if (sec->flags & (S_LAZY_SYMBOL_POINTERS | S_NON_LAZY_SYMBOL_POINTERS)) {
-                            void **ptrs = (void **)((uintptr_t)mh + sec->addr);
-                            size_t ptrs_size = sec->size;
-                            make_page_writable(ptrs, ptrs_size);
-                            for (uint32_t p = 0; p < ptrs_size / sizeof(void *); p++) {
-                                uint32_t idx = indirects[sec->reserved1 + p];
-                                if (idx == 0 || idx >= symtab->nsyms) continue;
-                                struct nlist_64 *e = &nl[idx];
-                                if (e->n_un.n_strx == 0) continue;
-                                const char *sname = str + e->n_un.n_strx;
-                                if (*sname == '_') sname++;
-                                for (int j = 0; j < n; j++) {
-                                    if (strcmp(sname, r[j].name) != 0) continue;
-                                    if (r[j].replaced && !*r[j].replaced) *r[j].replaced = ptrs[p];
-                                    ptrs[p] = r[j].replacement;
-                                }
-                            }
+    const struct segment_command_64 *seg = (const struct segment_command_64 *)(mh + 1);
+    for (uint32_t k = 0; k < mh->ncmds; k++) {
+        if (seg->cmdsize == 0) break;
+        if (seg->cmd == LC_SEGMENT_64) {
+            if (strcmp(seg->segname, "__DATA") == 0 || strcmp(seg->segname, "__DATA_CONST") == 0) {
+                struct section_64 *sec = (struct section_64 *)(seg + 1);
+                for (uint32_t s = 0; s < seg->nsects; s++, sec++) {
+                    if (!(sec->flags & (S_LAZY_SYMBOL_POINTERS | S_NON_LAZY_SYMBOL_POINTERS))) continue;
+                    size_t count = sec->size / sizeof(void *);
+                    if (count == 0) continue;
+                    void **ptrs = (void **)((uintptr_t)slide + (uintptr_t)sec->addr);
+                    make_page_writable(ptrs, sec->size);
+                    for (size_t p = 0; p < count; p++) {
+                        if (!ptrs[p]) continue;
+                        uint32_t symidx = sec->reserved1 + (uint32_t)p;
+                        if (symidx >= dysym->nindirectsyms) continue;
+                        uint32_t idx = indirects[symidx];
+                        if (idx == INDIRECT_SYMBOL_ABS || idx == INDIRECT_SYMBOL_LOCAL || idx >= symtab->nsyms) continue;
+                        struct nlist_64 *e = &nl[idx];
+                        if (e->n_un.n_strx == 0 || e->n_un.n_strx >= symtab->strsize) continue;
+                        const char *sname = str + e->n_un.n_strx;
+                        if (*sname == '_') sname++;
+                        for (int j = 0; j < n; j++) {
+                            if (strcmp(sname, r[j].name) != 0) continue;
+                            if (ptrs[p] == r[j].replacement) break;
+                            if (r[j].replaced && !*r[j].replaced) *r[j].replaced = ptrs[p];
+                            ptrs[p] = r[j].replacement;
+                            break;
                         }
-                        sec++;
                     }
                 }
             }
-            lc2 = (struct load_command *)((uintptr_t)lc2 + lc2->cmdsize);
         }
+        seg = (const struct segment_command_64 *)((uintptr_t)seg + seg->cmdsize);
+    }
+    return 1;
+}
+
+int rebind_symbols_image(void *header, intptr_t slide, struct rebinding rebindings[], size_t rebindings_nel) {
+    (void)slide;
+    return rebind_one_image((const struct mach_header *)header, rebindings, (int)rebindings_nel);
+}
+
+int rebind_symbols(struct rebinding rebindings[], size_t rebindings_nel) {
+    Dl_info self_info;
+    const void *self_header = NULL;
+    if (dladdr((const void *)&rebind_symbols, &self_info)) self_header = self_info.dli_fbase;
+
+    uint32_t nimg = _dyld_image_count();
+    for (uint32_t img = 0; img < nimg; img++) {
+        const char *name = _dyld_get_image_name(img);
+        if (is_system_image(name)) continue;
+        const struct mach_header *mh = _dyld_get_image_header(img);
+        if (!mh) continue;
+        if (self_header && (const void *)mh == self_header) continue;
+        rebind_one_image(mh, rebindings, (int)rebindings_nel);
     }
     return 0;
 }
 
-int rebind_symbols(struct rebinding rebindings[], size_t rebindings_nel) {
-    return fishhook_rebind(rebindings, (int)rebindings_nel);
-}
-
-void fishhook_apply(struct rebinding *r, int n) { fishhook_rebind(r, n); }
+void fishhook_apply(struct rebinding *r, int n) { rebind_symbols(r, (size_t)n); }

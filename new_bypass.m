@@ -1,29 +1,42 @@
-// new_bypass.m ? Fluorite-style Stub* bypass family
+// new_bypass.m — Fluorite-style Stub* bypass family (hardened)
 #import "new_bypass.h"
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <sys/sysctl.h>
 #import <sys/types.h>
-#ifndef PT_DENY_ATTACH
-#define PT_DENY_ATTACH 31
-#endif
-extern int ptrace(int request, pid_t pid, caddr_t addr, int data);
 #import <sys/stat.h>
 #import <sys/fcntl.h>
+#import <sys/mount.h>
 #import <dirent.h>
 #import <unistd.h>
 #import <string.h>
 #import <stdio.h>
+#import <stdint.h>
 #import <errno.h>
 #import <dlfcn.h>
+#import <pthread.h>
 #import <mach/mach.h>
+#import <mach-o/dyld.h>
+#import <mach-o/loader.h>
 #import <CommonCrypto/CommonCrypto.h>
 #import "fishhook.h"
 
+#ifndef PT_DENY_ATTACH
+#define PT_DENY_ATTACH 31
+#endif
+#ifndef ENOATTR
+#define ENOATTR 93
+#endif
+extern int ptrace(int request, pid_t pid, caddr_t addr, int data);
+
+// ---------- original function pointers (fishhook fills these) ----------
 static int      (*orig_stat)(const char *, struct stat *) = NULL;
 static int      (*orig_lstat)(const char *, struct stat *) = NULL;
 static int      (*orig_fstatat)(int, const char *, struct stat *, int) = NULL;
+static int      (*orig_stat64)(const char *, void *) = NULL;
+static int      (*orig_lstat64)(const char *, void *) = NULL;
+static int      (*orig_fstatat64)(int, const char *, void *, int) = NULL;
 static int      (*orig_statfs)(const char *, struct statfs *) = NULL;
 static int      (*orig_access)(const char *, int) = NULL;
 static int      (*orig_faccessat)(int, const char *, int, int) = NULL;
@@ -38,10 +51,15 @@ static struct dirent *(*orig_readdir)(DIR *) = NULL;
 static int      (*orig_closedir)(DIR *) = NULL;
 static ssize_t  (*orig_readlink)(const char *, char *, size_t) = NULL;
 static char    *(*orig_realpath)(const char *, char *) = NULL;
+static int      (*orig_getattrlist)(const char *, void *, void *, size_t, unsigned long) = NULL;
+static ssize_t  (*orig_getxattr)(const char *, const char *, void *, size_t, uint32_t, int) = NULL;
+static ssize_t  (*orig_listxattr)(const char *, char *, size_t, int) = NULL;
 static int      (*orig_ptrace)(int, pid_t, caddr_t, int) = NULL;
 static int      (*orig_sysctl)(int *, u_int, void *, size_t *, void *, size_t) = NULL;
 static int      (*orig_sysctlbyname)(const char *, void *, size_t *, void *, size_t) = NULL;
 static int      (*orig_task_info)(task_name_t, task_flavor_t, task_info_t, mach_msg_type_number_t *) = NULL;
+static pid_t    (*orig_getppid)(void) = NULL;
+static pid_t    (*orig_fork)(void) = NULL;
 static unsigned char *(*orig_CC_MD5)(const void *, CC_LONG, unsigned char *) = NULL;
 static unsigned char *(*orig_CC_SHA256)(const void *, CC_LONG, unsigned char *) = NULL;
 static uint32_t (*orig_dyld_image_count)(void) = NULL;
@@ -52,54 +70,140 @@ static int      (*orig_dladdr)(const void *, Dl_info *) = NULL;
 static void    *(*orig_dlopen)(const char *, int) = NULL;
 static void    *(*orig_dlsym)(void *, const char *) = NULL;
 static kern_return_t (*orig_vm_read_overwrite)(vm_map_read_t, vm_address_t, vm_size_t, vm_address_t, vm_size_t *) = NULL;
-static NSArray  *(*orig_objc_copyImageNames)(void) = NULL;
+static kern_return_t (*orig_mach_vm_read_overwrite)(vm_map_read_t, uint64_t, uint64_t, uint64_t, uint64_t *) = NULL;
+static kern_return_t (*orig_vm_read)(vm_map_t, vm_address_t, vm_size_t, vm_offset_t *, mach_msg_type_number_t *) = NULL;
+static const char **(*orig_objc_copyImageNames)(uint32_t *) = NULL;
 static IMP      (*orig_method_getImplementation)(Method) = NULL;
 static IMP      (*orig_class_getMethodImplementation)(Class, SEL) = NULL;
 
-static uintptr_t g_self_header = 0;
-static intptr_t  g_self_slide  = 0;
+// ---------- self image tracking ----------
+static const struct mach_header *g_self_header = NULL;
+static uintptr_t g_self_min = 0;
+static uintptr_t g_self_max = 0;
+static char g_self_path[1024] = {0};
 
 static void cache_self_image(void) {
+    if (g_self_header) return;
     Dl_info info;
-    if (orig_dladdr && orig_dladdr((const void *)&cache_self_image, &info)) {
-        g_self_header = (uintptr_t)info.dli_fbase;
-        if (orig_dyld_image_count && orig_dyld_get_image_header && orig_dyld_get_image_vmaddr_slide) {
-            uint32_t n = orig_dyld_image_count();
-            for (uint32_t i = 0; i < n; i++) {
-                const struct mach_header *h = orig_dyld_get_image_header(i);
-                if ((uintptr_t)h == g_self_header) {
-                    g_self_slide = orig_dyld_get_image_vmaddr_slide(i);
-                    break;
-                }
-            }
-        }
+    if (!dladdr((const void *)&cache_self_image, &info) || !info.dli_fbase) return;
+    g_self_header = (const struct mach_header *)info.dli_fbase;
+    if (info.dli_fname) {
+        strncpy(g_self_path, info.dli_fname, sizeof(g_self_path) - 1);
+        g_self_path[sizeof(g_self_path) - 1] = '\0';
     }
-}
-static int is_self_addr(const void *addr) {
-    if (!g_self_header || !addr) return 0;
-    return ((uintptr_t)addr >= g_self_header) &&
-           ((uintptr_t)addr <  g_self_header + 0x2000000);
+
+    const struct mach_header_64 *mh = (const struct mach_header_64 *)g_self_header;
+    if (mh->magic != MH_MAGIC_64) {
+        g_self_min = (uintptr_t)g_self_header;
+        g_self_max = g_self_min + 0x1000000;
+        return;
+    }
+
+    const struct load_command *lc = (const struct load_command *)(mh + 1);
+    uintptr_t text_vmaddr = 0;
+    for (uint32_t i = 0; i < mh->ncmds; i++) {
+        if (lc->cmdsize == 0) break;
+        if (lc->cmd == LC_SEGMENT_64) {
+            const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
+            if (strcmp(seg->segname, "__TEXT") == 0) { text_vmaddr = (uintptr_t)seg->vmaddr; break; }
+        }
+        lc = (const struct load_command *)((uintptr_t)lc + lc->cmdsize);
+    }
+    intptr_t slide = (intptr_t)((uintptr_t)g_self_header - text_vmaddr);
+
+    uintptr_t lo = (uintptr_t)-1, hi = 0;
+    lc = (const struct load_command *)(mh + 1);
+    for (uint32_t i = 0; i < mh->ncmds; i++) {
+        if (lc->cmdsize == 0) break;
+        if (lc->cmd == LC_SEGMENT_64) {
+            const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
+            uintptr_t s = (uintptr_t)slide + (uintptr_t)seg->vmaddr;
+            uintptr_t e = s + (uintptr_t)seg->vmsize;
+            if (s < lo) lo = s;
+            if (e > hi) hi = e;
+        }
+        lc = (const struct load_command *)((uintptr_t)lc + lc->cmdsize);
+    }
+    if (hi > lo) { g_self_min = lo; g_self_max = hi; }
 }
 
-static const char *g_jb_paths[] = {
-    "/Applications/Cydia.app", "/Library/MobileSubstrate/MobileSubstrate.dylib",
-    "/bin/bash", "/usr/sbin/sshd", "/etc/apt", "/usr/bin/ssh",
-    "/private/var/lib/apt/", "/var/lib/cydia", "/var/cache/apt", "/var/lib/dpkg/status",
-    "/.installed_unc0ver", "/.bootstrapped_electra", "/jb/",
-    "/usr/lib/libsubstitute.dylib", "/usr/lib/libjailbreak.dylib",
-    "/usr/lib/libhooker.dylib", "/usr/lib/TweakInject",
-    "/Library/MobileSubstrate/DynamicLibraries",
-    NULL
-};
-static int is_jb_path(const char *p) {
-    if (!p) return 0;
-    for (int i = 0; g_jb_paths[i]; i++) if (strstr(p, g_jb_paths[i])) return 1;
+static int is_self_addr(const void *addr) {
+    uintptr_t a = (uintptr_t)addr;
+    if (!g_self_header || !addr) return 0;
+    return a >= g_self_min && a < g_self_max;
+}
+
+static uint32_t real_index_for_visible(uint32_t vis) {
+    if (!orig_dyld_image_count || !orig_dyld_get_image_header) return vis;
+    uint32_t n = orig_dyld_image_count();
+    uint32_t out = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        if (g_self_header && orig_dyld_get_image_header(i) == g_self_header) continue;
+        if (out == vis) return i;
+        out++;
+    }
+    return UINT32_MAX;
+}
+
+static int self_is_loaded(void) {
+    if (!g_self_header || !orig_dyld_image_count || !orig_dyld_get_image_header) return 0;
+    uint32_t n = orig_dyld_image_count();
+    for (uint32_t i = 0; i < n; i++) {
+        if (orig_dyld_get_image_header(i) == g_self_header) return 1;
+    }
     return 0;
 }
 
+// ---------- jailbreak paths ----------
+static const char *g_jb_paths[] = {
+    "/Applications/Cydia.app", "/Applications/Sileo.app", "/Applications/Zebra.app",
+    "/Applications/Installer.app", "/Applications/Filza.app",
+    "/Library/MobileSubstrate/MobileSubstrate.dylib",
+    "/Library/MobileSubstrate/DynamicLibraries",
+    "/Library/Frameworks/CydiaSubstrate.framework",
+    "/bin/bash", "/bin/sh", "/usr/sbin/sshd", "/etc/apt", "/etc/ssh",
+    "/usr/bin/ssh", "/usr/libexec/sshd-keygen-wrapper",
+    "/private/var/lib/apt/", "/var/lib/cydia", "/var/cache/apt", "/var/lib/dpkg",
+    "/private/var/lib/dpkg", "/var/lib/dpkg/status",
+    "/.installed_unc0ver", "/.bootstrapped_electra", "/jb/", "/var/jb",
+    "/usr/lib/libsubstitute.dylib", "/usr/lib/libjailbreak.dylib",
+    "/usr/lib/libhooker.dylib", "/usr/lib/libellekit.dylib",
+    "/usr/lib/libsubstrate.dylib", "/usr/lib/TweakInject", "/usr/lib/TweakLoader.dylib",
+    "/usr/libexec/ellekit", "/private/var/mobile/Library/Sileo",
+    "/var/mobile/Library/Sileo", "/private/var/mobile/Library/Zebra",
+    "/var/mobile/Library/Zebra",
+    NULL
+};
+
+static int is_jb_path(const char *p) {
+    if (!p) return 0;
+    for (int i = 0; g_jb_paths[i]; i++) {
+        if (strstr(p, g_jb_paths[i])) return 1;
+    }
+    return 0;
+}
+
+static int is_hidden_dirent(const char *n) {
+    if (!n) return 0;
+    static const char *bad[] = {
+        "Cydia", "Sileo", "Zebra", "Installer", "Filza",
+        "substrate", "Substrate", "substitute", "ellekit",
+        "TweakInject", "TweakLoader", "libhooker", "dpkg", "apt", "cydia",
+        ".installed_unc0ver", ".bootstrapped_electra", NULL
+    };
+    for (int i = 0; bad[i]; i++) {
+        if (strcmp(n, bad[i]) == 0) return 1;
+    }
+    return 0;
+}
+
+// ---------- filesystem stubs ----------
 static int stub_stat(const char *p, struct stat *b) { if (is_jb_path(p)) { errno = ENOENT; return -1; } return orig_stat(p, b); }
 static int stub_lstat(const char *p, struct stat *b) { if (is_jb_path(p)) { errno = ENOENT; return -1; } return orig_lstat(p, b); }
 static int stub_fstatat(int d, const char *p, struct stat *b, int f) { if (is_jb_path(p)) { errno = ENOENT; return -1; } return orig_fstatat(d, p, b, f); }
+static int stub_stat64(const char *p, void *b) { if (is_jb_path(p)) { errno = ENOENT; return -1; } return orig_stat64 ? orig_stat64(p, b) : -1; }
+static int stub_lstat64(const char *p, void *b) { if (is_jb_path(p)) { errno = ENOENT; return -1; } return orig_lstat64 ? orig_lstat64(p, b) : -1; }
+static int stub_fstatat64(int d, const char *p, void *b, int f) { if (is_jb_path(p)) { errno = ENOENT; return -1; } return orig_fstatat64 ? orig_fstatat64(d, p, b, f) : -1; }
 static int stub_statfs(const char *p, struct statfs *b) { if (is_jb_path(p)) { errno = ENOENT; return -1; } return orig_statfs(p, b); }
 static int stub_access(const char *p, int m) { if (is_jb_path(p)) { errno = ENOENT; return -1; } return orig_access(p, m); }
 static int stub_faccessat(int d, const char *p, int m, int f) { if (is_jb_path(p)) { errno = ENOENT; return -1; } return orig_faccessat(d, p, m, f); }
@@ -110,39 +214,73 @@ static FILE *stub_fopen(const char *p, const char *m) { if (is_jb_path(p)) { err
 static FILE *stub_freopen(const char *p, const char *m, FILE *f) { if (is_jb_path(p)) { errno = ENOENT; return NULL; } return orig_freopen(p, m, f); }
 static int stub_fcntl(int fd, int cmd, void *arg) { return orig_fcntl(fd, cmd, arg); }
 static DIR *stub_opendir(const char *p) { if (is_jb_path(p)) { errno = ENOENT; return NULL; } return orig_opendir(p); }
-static struct dirent *stub_readdir(DIR *d) { return orig_readdir(d); }
+static struct dirent *stub_readdir(DIR *d) {
+    if (!orig_readdir) return NULL;
+    struct dirent *e;
+    while ((e = orig_readdir(d)) != NULL) {
+        if (!is_hidden_dirent(e->d_name)) return e;
+    }
+    return NULL;
+}
 static int stub_closedir(DIR *d) { return orig_closedir(d); }
 static ssize_t stub_readlink(const char *p, char *b, size_t s) { if (is_jb_path(p)) { errno = ENOENT; return -1; } return orig_readlink(p, b, s); }
 static char *stub_realpath(const char *p, char *r) { if (is_jb_path(p)) { errno = ENOENT; return NULL; } return orig_realpath(p, r); }
+static int stub_getattrlist(const char *p, void *al, void *attr, size_t sz, unsigned long opts) {
+    if (is_jb_path(p)) { errno = ENOENT; return -1; }
+    return orig_getattrlist ? orig_getattrlist(p, al, attr, sz, opts) : -1;
+}
+static ssize_t stub_getxattr(const char *p, const char *n, void *v, size_t sz, uint32_t pos, int opts) {
+    if (is_jb_path(p)) { errno = ENOATTR; return -1; }
+    return orig_getxattr ? orig_getxattr(p, n, v, sz, pos, opts) : -1;
+}
+static ssize_t stub_listxattr(const char *p, char *b, size_t sz, int opts) {
+    if (is_jb_path(p)) { errno = ENOATTR; return -1; }
+    return orig_listxattr ? orig_listxattr(p, b, sz, opts) : -1;
+}
 
+// ---------- anti-debug stubs ----------
 static int stub_ptrace(int req, pid_t pid, caddr_t addr, int data) {
     if (req == PT_DENY_ATTACH) return 0;
-    return orig_ptrace(req, pid, addr, data);
+    return orig_ptrace ? orig_ptrace(req, pid, addr, data) : -1;
 }
+
+static void strip_traced(void *oldp, size_t *oldlenp) {
+    if (!oldp || !oldlenp) return;
+    size_t n = *oldlenp / sizeof(struct kinfo_proc);
+    struct kinfo_proc *kp = (struct kinfo_proc *)oldp;
+    for (size_t i = 0; i < n; i++) kp[i].kp_proc.p_flag &= ~P_TRACED;
+}
+
 static int stub_sysctl(int *name, u_int namelen, void *oldp, size_t *oldlenp, void *newp, size_t newlen) {
     int r = orig_sysctl(name, namelen, oldp, oldlenp, newp, newlen);
-    if (namelen == 4 && name[0] == CTL_KERN && name[1] == KERN_PROC && name[2] == KERN_PROC_PID && oldp && oldlenp && *oldlenp >= sizeof(struct kinfo_proc)) {
-        struct kinfo_proc *kp = (struct kinfo_proc *)oldp;
-        kp->kp_proc.p_flag &= ~P_TRACED;
+    if (r == 0 && name && namelen >= 3 && name[0] == CTL_KERN && name[1] == KERN_PROC) {
+        if (name[2] == KERN_PROC_PID || name[2] == KERN_PROC_ALL) {
+            strip_traced(oldp, oldlenp);
+        }
     }
     return r;
 }
+
 static int stub_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen) {
     int r = orig_sysctlbyname(name, oldp, oldlenp, newp, newlen);
-    if (name && strcmp(name, "kern.proc.pid") == 0 && oldp && oldlenp && *oldlenp >= sizeof(struct kinfo_proc)) {
-        struct kinfo_proc *kp = (struct kinfo_proc *)oldp;
-        kp->kp_proc.p_flag &= ~P_TRACED;
+    if (r == 0 && name && strncmp(name, "kern.proc", 9) == 0) {
+        strip_traced(oldp, oldlenp);
     }
     return r;
 }
+
 static int stub_task_info(task_name_t t, task_flavor_t f, task_info_t i, mach_msg_type_number_t *c) {
     if (f == TASK_DYLD_INFO && i) {
         memset(i, 0, sizeof(struct task_dyld_info));
         return KERN_SUCCESS;
     }
-    return orig_task_info(t, f, i, c);
+    return orig_task_info ? orig_task_info(t, f, i, c) : KERN_FAILURE;
 }
 
+static pid_t stub_getppid(void) { return 1; }
+static pid_t stub_fork(void) { errno = EPERM; return -1; }
+
+// ---------- hash spoof ----------
 // clean hash values for UnityFramework (from fluorite.zip)
 static const uint8_t g_clean_md5[16] = {
     0xDB, 0x0C, 0xD0, 0x3F, 0x40, 0x76, 0xA7, 0x6A,
@@ -157,12 +295,13 @@ static const uint8_t g_clean_sha256[32] = {
 
 static int is_uf_data(const void *data, CC_LONG len) {
     if (!data) return 0;
+    Dl_info info;
+    if (dladdr(data, &info) && info.dli_fname && strstr(info.dli_fname, "UnityFramework")) return 1;
     if ((int64_t)len >= 200000000LL && (int64_t)len <= 215000000LL) {
-        uint32_t magic = *(const uint32_t *)data;
+        uint32_t magic = 0;
+        memcpy(&magic, data, sizeof(magic));
         if (magic == 0xFEEDFACF || magic == 0xCFFAEDFE) return 1;
     }
-    Dl_info info;
-    if (orig_dladdr && orig_dladdr(data, &info) && info.dli_fname && strstr(info.dli_fname, "UnityFramework")) return 1;
     return 0;
 }
 
@@ -175,38 +314,81 @@ static unsigned char *stub_CC_SHA256(const void *data, CC_LONG len, unsigned cha
     return orig_CC_SHA256(data, len, md);
 }
 
-static uint32_t stub_dyld_image_count(void) { uint32_t n = orig_dyld_image_count(); return n > 0 ? n - 1 : 0; }
-static const char *stub_dyld_get_image_name(uint32_t idx) { return orig_dyld_get_image_name(idx); }
-static const struct mach_header *stub_dyld_get_image_header(uint32_t idx) { return orig_dyld_get_image_header(idx); }
-static intptr_t stub_dyld_get_image_vmaddr_slide(uint32_t idx) { return orig_dyld_get_image_vmaddr_slide(idx); }
+// ---------- dyld / module hiding ----------
+static uint32_t stub_dyld_image_count(void) {
+    uint32_t n = orig_dyld_image_count();
+    if (n > 0 && self_is_loaded()) return n - 1;
+    return n;
+}
+static const char *stub_dyld_get_image_name(uint32_t idx) {
+    uint32_t r = real_index_for_visible(idx);
+    return (r == UINT32_MAX) ? NULL : orig_dyld_get_image_name(r);
+}
+static const struct mach_header *stub_dyld_get_image_header(uint32_t idx) {
+    uint32_t r = real_index_for_visible(idx);
+    return (r == UINT32_MAX) ? NULL : orig_dyld_get_image_header(r);
+}
+static intptr_t stub_dyld_get_image_vmaddr_slide(uint32_t idx) {
+    uint32_t r = real_index_for_visible(idx);
+    return (r == UINT32_MAX) ? 0 : orig_dyld_get_image_vmaddr_slide(r);
+}
 static int stub_dladdr(const void *addr, Dl_info *info) {
     if (is_self_addr(addr)) return 0;
     return orig_dladdr(addr, info);
 }
 static void *stub_dlopen(const char *p, int f) { return orig_dlopen(p, f); }
 static void *stub_dlsym(void *h, const char *s) { return orig_dlsym(h, s); }
+
+static int is_hidden_name(const char *p) {
+    if (!p) return 0;
+    if (g_self_path[0] && strcmp(p, g_self_path) == 0) return 1;
+    return strstr(p, "bypass") || strstr(p, "Fluorite") || strstr(p, "vesper");
+}
+
 static kern_return_t stub_vm_read_overwrite(vm_map_read_t t, vm_address_t a, vm_size_t s, vm_address_t d, vm_size_t *o) {
     if (is_self_addr((const void *)a)) return KERN_FAILURE;
     return orig_vm_read_overwrite(t, a, s, d, o);
 }
-static NSArray *stub_objc_copyImageNames(void) {
-    NSArray *all = orig_objc_copyImageNames();
-    NSMutableArray *out = [NSMutableArray arrayWithCapacity:all.count];
-    for (NSString *p in all) {
-        if (![p containsString:@"Fluorite"] && ![p containsString:@"bypass"]) {
-            [out addObject:p];
-        }
+static kern_return_t stub_mach_vm_read_overwrite(vm_map_read_t t, uint64_t a, uint64_t s, uint64_t d, uint64_t *o) {
+    if (is_self_addr((const void *)(uintptr_t)a)) return KERN_FAILURE;
+    return orig_mach_vm_read_overwrite ? orig_mach_vm_read_overwrite(t, a, s, d, o) : KERN_FAILURE;
+}
+static kern_return_t stub_vm_read(vm_map_t t, vm_address_t a, vm_size_t s, vm_offset_t *d, mach_msg_type_number_t *c) {
+    if (is_self_addr((const void *)a)) return KERN_FAILURE;
+    return orig_vm_read ? orig_vm_read(t, a, s, d, c) : KERN_FAILURE;
+}
+
+static const char **stub_objc_copyImageNames(uint32_t *outCount) {
+    if (!orig_objc_copyImageNames) { if (outCount) *outCount = 0; return NULL; }
+    uint32_t n = 0;
+    const char **all = orig_objc_copyImageNames(&n);
+    if (!all) { if (outCount) *outCount = 0; return NULL; }
+    const char **out = (const char **)calloc(n ? n : 1, sizeof(char *));
+    if (!out) { if (outCount) *outCount = 0; return all; }
+    uint32_t m = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        if (!all[i] || is_hidden_name(all[i])) continue;
+        out[m++] = all[i];
     }
+    free((void *)all);
+    if (outCount) *outCount = m;
     return out;
 }
+
 static IMP stub_method_getImplementation(Method m) { return orig_method_getImplementation(m); }
 static IMP stub_class_getMethodImplementation(Class c, SEL s) { return orig_class_getMethodImplementation(c, s); }
+
+// ---------- install / re-install ----------
+static pthread_mutex_t g_install_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static void install_rebinds(void) {
     struct rebinding rebinds[] = {
         { "stat",        (void *)stub_stat,        (void **)&orig_stat },
         { "lstat",       (void *)stub_lstat,       (void **)&orig_lstat },
         { "fstatat",     (void *)stub_fstatat,     (void **)&orig_fstatat },
+        { "stat64",      (void *)stub_stat64,      (void **)&orig_stat64 },
+        { "lstat64",     (void *)stub_lstat64,     (void **)&orig_lstat64 },
+        { "fstatat64",   (void *)stub_fstatat64,   (void **)&orig_fstatat64 },
         { "statfs",      (void *)stub_statfs,      (void **)&orig_statfs },
         { "access",      (void *)stub_access,      (void **)&orig_access },
         { "faccessat",   (void *)stub_faccessat,   (void **)&orig_faccessat },
@@ -222,10 +404,16 @@ static void install_rebinds(void) {
         { "readlink",    (void *)stub_readlink,    (void **)&orig_readlink },
         { "realpath",    (void *)stub_realpath,    (void **)&orig_realpath },
         { "realpath$DARWIN_EXTSN", (void *)stub_realpath, (void **)&orig_realpath },
+        { "getattrlist", (void *)stub_getattrlist, (void **)&orig_getattrlist },
+        { "getxattr",    (void *)stub_getxattr,    (void **)&orig_getxattr },
+        { "listxattr",   (void *)stub_listxattr,   (void **)&orig_listxattr },
         { "ptrace",      (void *)stub_ptrace,      (void **)&orig_ptrace },
         { "sysctl",      (void *)stub_sysctl,      (void **)&orig_sysctl },
+        { "__sysctl",    (void *)stub_sysctl,      (void **)&orig_sysctl },
         { "sysctlbyname",(void *)stub_sysctlbyname,(void **)&orig_sysctlbyname },
         { "task_info",   (void *)stub_task_info,   (void **)&orig_task_info },
+        { "getppid",     (void *)stub_getppid,     (void **)&orig_getppid },
+        { "fork",        (void *)stub_fork,        (void **)&orig_fork },
         { "CC_MD5",      (void *)stub_CC_MD5,      (void **)&orig_CC_MD5 },
         { "CC_SHA256",   (void *)stub_CC_SHA256,   (void **)&orig_CC_SHA256 },
         { "_dyld_image_count", (void *)stub_dyld_image_count, (void **)&orig_dyld_image_count },
@@ -236,11 +424,21 @@ static void install_rebinds(void) {
         { "dlopen",      (void *)stub_dlopen,      (void **)&orig_dlopen },
         { "dlsym",       (void *)stub_dlsym,       (void **)&orig_dlsym },
         { "vm_read_overwrite", (void *)stub_vm_read_overwrite, (void **)&orig_vm_read_overwrite },
+        { "mach_vm_read_overwrite", (void *)stub_mach_vm_read_overwrite, (void **)&orig_mach_vm_read_overwrite },
+        { "vm_read",     (void *)stub_vm_read,     (void **)&orig_vm_read },
         { "objc_copyImageNames", (void *)stub_objc_copyImageNames, (void **)&orig_objc_copyImageNames },
         { "method_getImplementation", (void *)stub_method_getImplementation, (void **)&orig_method_getImplementation },
         { "class_getMethodImplementation", (void *)stub_class_getMethodImplementation, (void **)&orig_class_getMethodImplementation },
     };
+    pthread_mutex_lock(&g_install_lock);
     rebind_symbols(rebinds, sizeof(rebinds) / sizeof(rebinds[0]));
+    pthread_mutex_unlock(&g_install_lock);
+}
+
+static void on_image_added(const struct mach_header *mh, intptr_t slide) {
+    (void)mh; (void)slide;
+    cache_self_image();
+    install_rebinds();
 }
 
 void newbypass_install(void) {
@@ -249,5 +447,5 @@ void newbypass_install(void) {
     once = 1;
     cache_self_image();
     install_rebinds();
+    _dyld_register_func_for_add_image(on_image_added);
 }
-
