@@ -180,7 +180,7 @@ static int rebind_classic(struct symtab_command *symtab, struct dysymtab_command
                             if (!r[j].name || !name_matches(sname, r[j].name)) continue;
                             void *old = ptrs[p];
                             patch_slot(&ptrs[p], r, j);
-                            log_rebind(path, sname, sec->sectname,
+                            log_rebind(NULL, sname, sec->sectname,
                                        (uint64_t)slide + (uint64_t)sec->addr + (uint64_t)p * sizeof(void *),
                                        old, ptrs[p]);
                             break;
