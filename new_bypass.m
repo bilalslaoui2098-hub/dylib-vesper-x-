@@ -198,22 +198,24 @@ static int is_hidden_dirent(const char *n) {
 }
 
 // ---------- filesystem stubs ----------
-static int stub_stat(const char *p, struct stat *b) { if (is_jb_path(p)) { errno = ENOENT; return -1; } return orig_stat(p, b); }
-static int stub_lstat(const char *p, struct stat *b) { if (is_jb_path(p)) { errno = ENOENT; return -1; } return orig_lstat(p, b); }
-static int stub_fstatat(int d, const char *p, struct stat *b, int f) { if (is_jb_path(p)) { errno = ENOENT; return -1; } return orig_fstatat(d, p, b, f); }
+// Every stub is NULL-safe: if the real function was not resolved, fail
+// cleanly instead of jumping to NULL.
+static int stub_stat(const char *p, struct stat *b) { if (is_jb_path(p)) { errno = ENOENT; return -1; } return orig_stat ? orig_stat(p, b) : -1; }
+static int stub_lstat(const char *p, struct stat *b) { if (is_jb_path(p)) { errno = ENOENT; return -1; } return orig_lstat ? orig_lstat(p, b) : -1; }
+static int stub_fstatat(int d, const char *p, struct stat *b, int f) { if (is_jb_path(p)) { errno = ENOENT; return -1; } return orig_fstatat ? orig_fstatat(d, p, b, f) : -1; }
 static int stub_stat64(const char *p, void *b) { if (is_jb_path(p)) { errno = ENOENT; return -1; } return orig_stat64 ? orig_stat64(p, b) : -1; }
 static int stub_lstat64(const char *p, void *b) { if (is_jb_path(p)) { errno = ENOENT; return -1; } return orig_lstat64 ? orig_lstat64(p, b) : -1; }
 static int stub_fstatat64(int d, const char *p, void *b, int f) { if (is_jb_path(p)) { errno = ENOENT; return -1; } return orig_fstatat64 ? orig_fstatat64(d, p, b, f) : -1; }
-static int stub_statfs(const char *p, struct statfs *b) { if (is_jb_path(p)) { errno = ENOENT; return -1; } return orig_statfs(p, b); }
-static int stub_access(const char *p, int m) { if (is_jb_path(p)) { errno = ENOENT; return -1; } return orig_access(p, m); }
-static int stub_faccessat(int d, const char *p, int m, int f) { if (is_jb_path(p)) { errno = ENOENT; return -1; } return orig_faccessat(d, p, m, f); }
-static int stub_open(const char *p, int f, mode_t m) { if (is_jb_path(p)) { errno = ENOENT; return -1; } return orig_open(p, f, m); }
-static int stub_openat(int d, const char *p, int f, mode_t m) { if (is_jb_path(p)) { errno = ENOENT; return -1; } return orig_openat(d, p, f, m); }
-static int stub_open_dprotected_np(const char *p, int f, mode_t m, int c, int dp) { if (is_jb_path(p)) { errno = ENOENT; return -1; } return orig_open_dprotected_np(p, f, m, c, dp); }
-static FILE *stub_fopen(const char *p, const char *m) { if (is_jb_path(p)) { errno = ENOENT; return NULL; } return orig_fopen(p, m); }
-static FILE *stub_freopen(const char *p, const char *m, FILE *f) { if (is_jb_path(p)) { errno = ENOENT; return NULL; } return orig_freopen(p, m, f); }
-static int stub_fcntl(int fd, int cmd, void *arg) { return orig_fcntl(fd, cmd, arg); }
-static DIR *stub_opendir(const char *p) { if (is_jb_path(p)) { errno = ENOENT; return NULL; } return orig_opendir(p); }
+static int stub_statfs(const char *p, struct statfs *b) { if (is_jb_path(p)) { errno = ENOENT; return -1; } return orig_statfs ? orig_statfs(p, b) : -1; }
+static int stub_access(const char *p, int m) { if (is_jb_path(p)) { errno = ENOENT; return -1; } return orig_access ? orig_access(p, m) : -1; }
+static int stub_faccessat(int d, const char *p, int m, int f) { if (is_jb_path(p)) { errno = ENOENT; return -1; } return orig_faccessat ? orig_faccessat(d, p, m, f) : -1; }
+static int stub_open(const char *p, int f, mode_t m) { if (is_jb_path(p)) { errno = ENOENT; return -1; } return orig_open ? orig_open(p, f, m) : -1; }
+static int stub_openat(int d, const char *p, int f, mode_t m) { if (is_jb_path(p)) { errno = ENOENT; return -1; } return orig_openat ? orig_openat(d, p, f, m) : -1; }
+static int stub_open_dprotected_np(const char *p, int f, mode_t m, int c, int dp) { if (is_jb_path(p)) { errno = ENOENT; return -1; } return orig_open_dprotected_np ? orig_open_dprotected_np(p, f, m, c, dp) : -1; }
+static FILE *stub_fopen(const char *p, const char *m) { if (is_jb_path(p)) { errno = ENOENT; return NULL; } return orig_fopen ? orig_fopen(p, m) : NULL; }
+static FILE *stub_freopen(const char *p, const char *m, FILE *f) { if (is_jb_path(p)) { errno = ENOENT; return NULL; } return orig_freopen ? orig_freopen(p, m, f) : NULL; }
+static int stub_fcntl(int fd, int cmd, void *arg) { return orig_fcntl ? orig_fcntl(fd, cmd, arg) : -1; }
+static DIR *stub_opendir(const char *p) { if (is_jb_path(p)) { errno = ENOENT; return NULL; } return orig_opendir ? orig_opendir(p) : NULL; }
 static struct dirent *stub_readdir(DIR *d) {
     if (!orig_readdir) return NULL;
     struct dirent *e;
@@ -222,9 +224,9 @@ static struct dirent *stub_readdir(DIR *d) {
     }
     return NULL;
 }
-static int stub_closedir(DIR *d) { return orig_closedir(d); }
-static ssize_t stub_readlink(const char *p, char *b, size_t s) { if (is_jb_path(p)) { errno = ENOENT; return -1; } return orig_readlink(p, b, s); }
-static char *stub_realpath(const char *p, char *r) { if (is_jb_path(p)) { errno = ENOENT; return NULL; } return orig_realpath(p, r); }
+static int stub_closedir(DIR *d) { return orig_closedir ? orig_closedir(d) : 0; }
+static ssize_t stub_readlink(const char *p, char *b, size_t s) { if (is_jb_path(p)) { errno = ENOENT; return -1; } return orig_readlink ? orig_readlink(p, b, s) : -1; }
+static char *stub_realpath(const char *p, char *r) { if (is_jb_path(p)) { errno = ENOENT; return NULL; } return orig_realpath ? orig_realpath(p, r) : NULL; }
 static int stub_getattrlist(const char *p, void *al, void *attr, size_t sz, unsigned long opts) {
     if (is_jb_path(p)) { errno = ENOENT; return -1; }
     return orig_getattrlist ? orig_getattrlist(p, al, attr, sz, opts) : -1;
@@ -252,6 +254,7 @@ static void strip_traced(void *oldp, size_t *oldlenp) {
 }
 
 static int stub_sysctl(int *name, u_int namelen, void *oldp, size_t *oldlenp, void *newp, size_t newlen) {
+    if (!orig_sysctl) { errno = ENOSYS; return -1; }
     int r = orig_sysctl(name, namelen, oldp, oldlenp, newp, newlen);
     if (r == 0 && name && namelen >= 3 && name[0] == CTL_KERN && name[1] == KERN_PROC) {
         if (name[2] == KERN_PROC_PID || name[2] == KERN_PROC_ALL) {
@@ -262,6 +265,7 @@ static int stub_sysctl(int *name, u_int namelen, void *oldp, size_t *oldlenp, vo
 }
 
 static int stub_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen) {
+    if (!orig_sysctlbyname) { errno = ENOSYS; return -1; }
     int r = orig_sysctlbyname(name, oldp, oldlenp, newp, newlen);
     if (r == 0 && name && strncmp(name, "kern.proc", 9) == 0) {
         strip_traced(oldp, oldlenp);
@@ -307,37 +311,39 @@ static int is_uf_data(const void *data, CC_LONG len) {
 
 static unsigned char *stub_CC_MD5(const void *data, CC_LONG len, unsigned char *md) {
     if (is_uf_data(data, len)) { memcpy(md, g_clean_md5, 16); return md; }
-    return orig_CC_MD5(data, len, md);
+    return orig_CC_MD5 ? orig_CC_MD5(data, len, md) : md;
 }
 static unsigned char *stub_CC_SHA256(const void *data, CC_LONG len, unsigned char *md) {
     if (is_uf_data(data, len)) { memcpy(md, g_clean_sha256, 32); return md; }
-    return orig_CC_SHA256(data, len, md);
+    return orig_CC_SHA256 ? orig_CC_SHA256(data, len, md) : md;
 }
 
 // ---------- dyld / module hiding ----------
 static uint32_t stub_dyld_image_count(void) {
+    if (!orig_dyld_image_count) return 0;
     uint32_t n = orig_dyld_image_count();
     if (n > 0 && self_is_loaded()) return n - 1;
     return n;
 }
 static const char *stub_dyld_get_image_name(uint32_t idx) {
+    if (!orig_dyld_get_image_name) return NULL;
     uint32_t r = real_index_for_visible(idx);
     return (r == UINT32_MAX) ? NULL : orig_dyld_get_image_name(r);
 }
 static const struct mach_header *stub_dyld_get_image_header(uint32_t idx) {
+    if (!orig_dyld_get_image_header) return NULL;
     uint32_t r = real_index_for_visible(idx);
     return (r == UINT32_MAX) ? NULL : orig_dyld_get_image_header(r);
 }
 static intptr_t stub_dyld_get_image_vmaddr_slide(uint32_t idx) {
+    if (!orig_dyld_get_image_vmaddr_slide) return 0;
     uint32_t r = real_index_for_visible(idx);
     return (r == UINT32_MAX) ? 0 : orig_dyld_get_image_vmaddr_slide(r);
 }
 static int stub_dladdr(const void *addr, Dl_info *info) {
     if (is_self_addr(addr)) return 0;
-    return orig_dladdr(addr, info);
+    return orig_dladdr ? orig_dladdr(addr, info) : 0;
 }
-static void *stub_dlopen(const char *p, int f) { return orig_dlopen(p, f); }
-static void *stub_dlsym(void *h, const char *s) { return orig_dlsym(h, s); }
 
 static int is_hidden_name(const char *p) {
     if (!p) return 0;
@@ -347,7 +353,7 @@ static int is_hidden_name(const char *p) {
 
 static kern_return_t stub_vm_read_overwrite(vm_map_read_t t, vm_address_t a, vm_size_t s, vm_address_t d, vm_size_t *o) {
     if (is_self_addr((const void *)a)) return KERN_FAILURE;
-    return orig_vm_read_overwrite(t, a, s, d, o);
+    return orig_vm_read_overwrite ? orig_vm_read_overwrite(t, a, s, d, o) : KERN_FAILURE;
 }
 static kern_return_t stub_mach_vm_read_overwrite(vm_map_read_t t, uint64_t a, uint64_t s, uint64_t d, uint64_t *o) {
     if (is_self_addr((const void *)(uintptr_t)a)) return KERN_FAILURE;
@@ -375,8 +381,7 @@ static const char **stub_objc_copyImageNames(uint32_t *outCount) {
     return out;
 }
 
-static IMP stub_method_getImplementation(Method m) { return orig_method_getImplementation(m); }
-static IMP stub_class_getMethodImplementation(Class c, SEL s) { return orig_class_getMethodImplementation(c, s); }
+
 
 // ---------- install / re-install ----------
 static pthread_mutex_t g_install_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -421,24 +426,41 @@ static void install_rebinds(void) {
         { "_dyld_get_image_header", (void *)stub_dyld_get_image_header, (void **)&orig_dyld_get_image_header },
         { "_dyld_get_image_vmaddr_slide", (void *)stub_dyld_get_image_vmaddr_slide, (void **)&orig_dyld_get_image_vmaddr_slide },
         { "dladdr",      (void *)stub_dladdr,      (void **)&orig_dladdr },
-        { "dlopen",      (void *)stub_dlopen,      (void **)&orig_dlopen },
-        { "dlsym",       (void *)stub_dlsym,       (void **)&orig_dlsym },
         { "vm_read_overwrite", (void *)stub_vm_read_overwrite, (void **)&orig_vm_read_overwrite },
         { "mach_vm_read_overwrite", (void *)stub_mach_vm_read_overwrite, (void **)&orig_mach_vm_read_overwrite },
         { "vm_read",     (void *)stub_vm_read,     (void **)&orig_vm_read },
         { "objc_copyImageNames", (void *)stub_objc_copyImageNames, (void **)&orig_objc_copyImageNames },
-        { "method_getImplementation", (void *)stub_method_getImplementation, (void **)&orig_method_getImplementation },
-        { "class_getMethodImplementation", (void *)stub_class_getMethodImplementation, (void **)&orig_class_getMethodImplementation },
     };
     pthread_mutex_lock(&g_install_lock);
+    // Resolve the real functions from libsystem first so a stub can never
+    // call through a NULL (or wrong) saved pointer.
+    for (size_t i = 0; i < sizeof(rebinds) / sizeof(rebinds[0]); i++) {
+        if (rebinds[i].replaced && !*rebinds[i].replaced) {
+            void *sym = dlsym(RTLD_DEFAULT, rebinds[i].name);
+            if (!sym && rebinds[i].name[0] == '_') sym = dlsym(RTLD_DEFAULT, rebinds[i].name + 1);
+            if (sym && sym != rebinds[i].replacement) *rebinds[i].replaced = sym;
+        }
+    }
     rebind_symbols(rebinds, sizeof(rebinds) / sizeof(rebinds[0]));
     pthread_mutex_unlock(&g_install_lock);
 }
 
-static void on_image_added(const struct mach_header *mh, intptr_t slide) {
-    (void)mh; (void)slide;
-    cache_self_image();
-    install_rebinds();
+// UnityFramework is loaded with dlopen after this dylib's constructor runs.
+// Poll from a background thread (safer than rebinding inside dyld's
+// image-added callback, which runs with the dyld lock held).
+static void *rebind_retry_thread(void *arg) {
+    (void)arg;
+    for (int i = 0; i < 120; i++) {
+        usleep(150 * 1000);
+        cache_self_image();
+        install_rebinds();
+        uint32_t n = _dyld_image_count();
+        for (uint32_t j = 0; j < n; j++) {
+            const char *nm = _dyld_get_image_name(j);
+            if (nm && strstr(nm, "UnityFramework")) return NULL;
+        }
+    }
+    return NULL;
 }
 
 void newbypass_install(void) {
@@ -447,5 +469,8 @@ void newbypass_install(void) {
     once = 1;
     cache_self_image();
     install_rebinds();
-    _dyld_register_func_for_add_image(on_image_added);
+    pthread_t th;
+    if (pthread_create(&th, NULL, rebind_retry_thread, NULL) == 0) {
+        pthread_detach(th);
+    }
 }
