@@ -103,11 +103,27 @@ static int name_matches(const char *a, const char *b) {
     return strcmp(a, b) == 0;
 }
 
-// Save the original pointer once and write the replacement.
+// Log every rebind into an app-image symbol-pointer section so a future
+// crash log can show which slot dropped to 0 / was overwritten.
+static void log_rebind(const char *image, const char *sname,
+                       const char *segname, uint64_t slot_va,
+                       void *old_val, void *new_val) {
+    (void)image; (void)segname;
+    if (!sname) sname = "(null)";
+    fprintf(stderr, "[fishhook] %s %s %s va=%llx old=%p new=%p\n",
+            image ? image : "?", sname, segname ? segname : "?",
+            (unsigned long long)slot_va, old_val, new_val);
+}
+
+// Save the original pointer once and write the replacement. Never clobber
+// a live slot with a NULL replacement (that turns the slot into a jump-to-0,
+// which is the pc=0 / CODESIGNING-Invalid-Page crash seen in drawInMTKView).
 static void patch_slot(void **slot, struct rebinding *r, int j) {
     if (*slot == r[j].replacement) return;
     if (r[j].replaced && !*r[j].replaced) *r[j].replaced = *slot;
-    *slot = r[j].replacement;
+    if (r[j].replacement != NULL) {
+        *slot = r[j].replacement;
+    }
 }
 
 // ---------- classic (indirect symbol table) rebinding ----------
@@ -162,7 +178,11 @@ static int rebind_classic(struct symtab_command *symtab, struct dysymtab_command
                         const char *sname = str + e->n_un.n_strx;
                         for (int j = 0; j < n; j++) {
                             if (!r[j].name || !name_matches(sname, r[j].name)) continue;
+                            void *old = ptrs[p];
                             patch_slot(&ptrs[p], r, j);
+                            log_rebind(path, sname, sec->sectname,
+                                       (uint64_t)slide + (uint64_t)sec->addr + (uint64_t)p * sizeof(void *),
+                                       old, ptrs[p]);
                             break;
                         }
                     }
