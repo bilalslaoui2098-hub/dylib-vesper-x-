@@ -8,6 +8,7 @@
 #include <mach/mach.h>
 #include <mach/vm_map.h>
 #include <stdint.h>
+#include <sys/types.h>
 #include "fishhook.h"
 
 #ifndef INDIRECT_SYMBOL_LOCAL
@@ -19,6 +20,58 @@
 #ifndef LC_DYLD_CHAINED_FIXUPS
 #define LC_DYLD_CHAINED_FIXUPS 0x80000034
 #endif
+
+// Mach-O chained fixups structures (little-endian, 64-bit).
+struct cf_header {
+    uint32_t fixups_version;
+    uint32_t starts_offset;
+    uint32_t imports_offset;
+    uint32_t symbols_offset;
+    uint32_t imports_count;
+    uint32_t imports_format;
+    uint32_t symbols_format;
+};
+
+struct cf_starts_in_image {
+    uint32_t seg_count;
+    uint32_t seg_info_offset[1];
+};
+
+struct cf_starts_in_segment {
+    uint32_t size;
+    uint16_t page_size;
+    uint16_t pointer_format;
+    uint64_t segment_offset;
+    uint32_t max_valid_pointer;
+    uint16_t page_count;
+    uint16_t page_start[1];
+};
+
+struct cf_import {
+    uint32_t lib_ordinal : 8,
+             weak_import : 1,
+             name_offset : 23;
+};
+
+struct cf_import_addend {
+    uint32_t lib_ordinal : 8,
+             weak_import : 1,
+             name_offset : 23;
+    int32_t addend;
+};
+
+struct cf_import_addend64 {
+    uint64_t lib_ordinal : 16,
+             weak_import : 1,
+             reserved : 15,
+             name_offset : 32;
+    uint64_t addend;
+};
+
+#define CF_PTR_64 2
+#define CF_PTR_64_OFFSET 6
+#define CF_START_NONE 0xFFFF
+#define CF_START_MULTI 0x8000
 
 static int make_page_writable(void *addr, size_t len) {
     vm_address_t page = (vm_address_t)addr & ~(vm_page_size - 1);
@@ -43,33 +96,24 @@ static int is_app_image(const char *name) {
     return strstr(name, ".app/") != NULL;
 }
 
-static int rebind_one_image(const struct mach_header *header, struct rebinding *r, int n) {
-    if (!header || !r || n <= 0) return 0;
-    const struct mach_header_64 *mh = (const struct mach_header_64 *)header;
-    if (mh->magic != MH_MAGIC_64) return 0;
+static int name_matches(const char *a, const char *b) {
+    if (!a || !b) return 0;
+    if (*a == '_') a++;
+    if (*b == '_') b++;
+    return strcmp(a, b) == 0;
+}
 
-    struct symtab_command *symtab = NULL;
-    struct dysymtab_command *dysym = NULL;
-    struct segment_command_64 *linkedit = NULL;
-    struct segment_command_64 *text_seg = NULL;
-    int chained = 0;
+// Save the original pointer once and write the replacement.
+static void patch_slot(void **slot, struct rebinding *r, int j) {
+    if (*slot == r[j].replacement) return;
+    if (r[j].replaced && !*r[j].replaced) *r[j].replaced = *slot;
+    *slot = r[j].replacement;
+}
 
-    const struct load_command *lc = (const struct load_command *)(mh + 1);
-    for (uint32_t i = 0; i < mh->ncmds; i++) {
-        if (lc->cmdsize == 0) break;
-        if (lc->cmd == LC_SYMTAB) symtab = (struct symtab_command *)lc;
-        else if (lc->cmd == LC_DYSYMTAB) dysym = (struct dysymtab_command *)lc;
-        else if (lc->cmd == LC_DYLD_CHAINED_FIXUPS) chained = 1;
-        else if (lc->cmd == LC_SEGMENT_64) {
-            struct segment_command_64 *seg = (struct segment_command_64 *)lc;
-            if (strcmp(seg->segname, "__LINKEDIT") == 0) linkedit = seg;
-            else if (strcmp(seg->segname, "__TEXT") == 0) text_seg = seg;
-        }
-        lc = (const struct load_command *)((uintptr_t)lc + lc->cmdsize);
-    }
-    // Chained-fixups images do not use the classic indirect symbol table:
-    // reserved1 is zero and indirectsymoff is not valid. Skip them safely.
-    if (chained) return 0;
+// ---------- classic (indirect symbol table) rebinding ----------
+static int rebind_classic(struct symtab_command *symtab, struct dysymtab_command *dysym,
+                          struct segment_command_64 *linkedit, struct segment_command_64 *text_seg,
+                          const struct mach_header_64 *mh, struct rebinding *r, int n) {
     if (!symtab || !dysym || !linkedit || !text_seg) return 0;
     if (symtab->nsyms == 0 || symtab->strsize == 0 || dysym->nindirectsyms == 0) return 0;
 
@@ -97,7 +141,6 @@ static int rebind_one_image(const struct mach_header *header, struct rebinding *
                 struct section_64 *sec = (struct section_64 *)(seg + 1);
                 for (uint32_t s = 0; s < seg->nsects; s++, sec++) {
                     if (!(sec->flags & (S_LAZY_SYMBOL_POINTERS | S_NON_LAZY_SYMBOL_POINTERS))) continue;
-                    // Keep the whole section inside its segment.
                     if (sec->addr < seg->vmaddr) continue;
                     if (sec->addr + sec->size > seg->vmaddr + seg->vmsize) continue;
                     size_t count = sec->size / sizeof(void *);
@@ -113,12 +156,9 @@ static int rebind_one_image(const struct mach_header *header, struct rebinding *
                         struct nlist_64 *e = &nl[idx];
                         if (e->n_un.n_strx == 0 || e->n_un.n_strx >= symtab->strsize) continue;
                         const char *sname = str + e->n_un.n_strx;
-                        if (*sname == '_') sname++;
                         for (int j = 0; j < n; j++) {
-                            if (!r[j].name || strcmp(sname, r[j].name) != 0) continue;
-                            if (ptrs[p] == r[j].replacement) break;
-                            if (r[j].replaced && !*r[j].replaced) *r[j].replaced = ptrs[p];
-                            ptrs[p] = r[j].replacement;
+                            if (!r[j].name || !name_matches(sname, r[j].name)) continue;
+                            patch_slot(&ptrs[p], r, j);
                             break;
                         }
                     }
@@ -130,9 +170,175 @@ static int rebind_one_image(const struct mach_header *header, struct rebinding *
     return 1;
 }
 
+// ---------- chained fixups rebinding ----------
+// Chain metadata lives in the fixups data, but the "next" links and bind
+// ordinals live in the pointer slots themselves. dyld overwrites those slots
+// at load time, so we read the slot chains from the on-disk image and patch
+// the matching live slots in memory.
+static const char *cf_import_name(const uint8_t *fixups, const struct cf_header *hdr, uint32_t ordinal, uint32_t datasize) {
+    if (ordinal >= hdr->imports_count) return NULL;
+    uint32_t name_off;
+    if (hdr->imports_format == 1) {
+        const struct cf_import *imps = (const struct cf_import *)(fixups + hdr->imports_offset);
+        name_off = imps[ordinal].name_offset;
+    } else if (hdr->imports_format == 2) {
+        const struct cf_import_addend *imps = (const struct cf_import_addend *)(fixups + hdr->imports_offset);
+        name_off = imps[ordinal].name_offset;
+    } else if (hdr->imports_format == 3) {
+        const struct cf_import_addend64 *imps = (const struct cf_import_addend64 *)(fixups + hdr->imports_offset);
+        name_off = (uint32_t)imps[ordinal].name_offset;
+    } else {
+        return NULL;
+    }
+    uint64_t off = (uint64_t)hdr->symbols_offset + name_off;
+    if (off >= datasize) return NULL;
+    const char *s = (const char *)(fixups + off);
+    // Require NUL terminator inside the fixups blob.
+    size_t maxlen = (size_t)(datasize - off);
+    if (memchr(s, 0, maxlen > 4096 ? 4096 : maxlen) == NULL) return NULL;
+    return s;
+}
+
+static int rebind_chained(const struct mach_header_64 *mh, const char *path,
+                          struct linkedit_data_command *fixcmd,
+                          struct segment_command_64 *linkedit, struct segment_command_64 *text_seg,
+                          struct segment_command_64 **segs, uint32_t nsegs,
+                          struct rebinding *r, int n) {
+    if (!path || !fixcmd || !linkedit || !text_seg) return 0;
+    if (fixcmd->datasize < sizeof(struct cf_header)) return 0;
+    if (fixcmd->dataoff < linkedit->fileoff) return 0;
+    if ((uint64_t)fixcmd->dataoff + fixcmd->datasize > (uint64_t)linkedit->fileoff + linkedit->filesize) return 0;
+
+    intptr_t slide = (intptr_t)((uintptr_t)mh - (uintptr_t)text_seg->vmaddr);
+    uintptr_t linkedit_base = (uintptr_t)slide + (uintptr_t)linkedit->vmaddr - (uintptr_t)linkedit->fileoff;
+    const uint8_t *fixups = (const uint8_t *)(linkedit_base + fixcmd->dataoff);
+    const uint32_t datasize = fixcmd->datasize;
+    const struct cf_header *hdr = (const struct cf_header *)fixups;
+
+    if (hdr->fixups_version != 0) return 0;
+    if (hdr->symbols_format != 0) return 0;
+    if (hdr->imports_format < 1 || hdr->imports_format > 3) return 0;
+    if (hdr->starts_offset >= datasize || hdr->imports_offset >= datasize || hdr->symbols_offset >= datasize) return 0;
+
+    const struct cf_starts_in_image *starts = (const struct cf_starts_in_image *)(fixups + hdr->starts_offset);
+    if ((uint64_t)hdr->starts_offset + sizeof(uint32_t) > datasize) return 0;
+    uint32_t seg_count = starts->seg_count;
+    if (seg_count > 256) return 0;
+    if ((uint64_t)hdr->starts_offset + sizeof(uint32_t) + (uint64_t)seg_count * sizeof(uint32_t) > datasize) return 0;
+
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return 0;
+
+    int patched = 0;
+    uint8_t *pagebuf = NULL;
+    size_t pagebuf_cap = 0;
+
+    for (uint32_t si = 0; si < seg_count; si++) {
+        uint32_t info_off = starts->seg_info_offset[si];
+        if (!info_off) continue;
+        if ((uint64_t)hdr->starts_offset + info_off + sizeof(struct cf_starts_in_segment) > datasize) continue;
+        const struct cf_starts_in_segment *ss = (const struct cf_starts_in_segment *)((const uint8_t *)starts + info_off);
+        if (ss->size < sizeof(struct cf_starts_in_segment)) continue;
+        if ((uint64_t)hdr->starts_offset + info_off + ss->size > datasize) continue;
+        if (ss->page_size == 0 || (ss->page_size & (ss->page_size - 1)) != 0) continue;
+        if (ss->pointer_format != CF_PTR_64 && ss->pointer_format != CF_PTR_64_OFFSET) continue;
+        if (si >= nsegs) continue;
+        const struct segment_command_64 *seg = segs[si];
+        if (!seg || seg->cmdsize < sizeof(struct segment_command_64)) continue;
+        // This segment must map file bytes at the same page layout.
+        if (seg->fileoff == 0 && seg->filesize == 0) continue;
+        uint64_t expect_off = (uint64_t)(seg->vmaddr - text_seg->vmaddr);
+        if (expect_off != ss->segment_offset) continue;
+        uint32_t npages = ss->page_count;
+        if ((uint64_t)sizeof(struct cf_starts_in_segment) + (npages > 0 ? (uint64_t)(npages - 1) * sizeof(uint16_t) : 0) > ss->size) continue;
+        if ((uint64_t)npages * ss->page_size > seg->filesize + ss->page_size) continue;
+
+        for (uint32_t pi = 0; pi < npages; pi++) {
+            uint16_t start = ss->page_start[pi];
+            if (start == CF_START_NONE) continue;
+            if (start & CF_START_MULTI) continue;
+            if (start > ss->page_size || ss->page_size - start < 8) continue;
+
+            uint64_t file_page = seg->fileoff + (uint64_t)pi * ss->page_size;
+
+            if (ss->page_size > pagebuf_cap) {
+                uint8_t *nb = (uint8_t *)realloc(pagebuf, ss->page_size);
+                if (!nb) break;
+                pagebuf = nb;
+                pagebuf_cap = ss->page_size;
+            }
+            if (fseeko(fp, (off_t)file_page, SEEK_SET) != 0) continue;
+            if (fread(pagebuf, 1, ss->page_size, fp) != ss->page_size) continue;
+
+            uintptr_t runtime_page = (uintptr_t)slide + (uintptr_t)seg->vmaddr + (uintptr_t)pi * ss->page_size;
+            if (!make_page_writable((void *)runtime_page, ss->page_size)) continue;
+            uint64_t off = start;
+            for (int guard = 0; guard < 200000; guard++) {
+                if (off + 8 > ss->page_size) break;
+                uint64_t val;
+                memcpy(&val, pagebuf + off, sizeof(val));
+                int is_bind = (int)((val >> 63) & 1);
+                uint32_t next = (uint32_t)((val >> 51) & 0xFFF);
+                if (is_bind) {
+                    uint32_t ordinal = (uint32_t)(val & 0xFFFFFF);
+                    const char *sname = cf_import_name(fixups, hdr, ordinal, datasize);
+                    if (sname) {
+                        for (int j = 0; j < n; j++) {
+                            if (!r[j].name || !name_matches(sname, r[j].name)) continue;
+                            patch_slot((void **)(runtime_page + off), r, j);
+                            patched = 1;
+                            break;
+                        }
+                    }
+                }
+                if (next == 0) break;
+                off += (uint64_t)next * 4;
+            }
+        }
+    }
+
+    free(pagebuf);
+    fclose(fp);
+    return patched;
+}
+
+static int rebind_one_image(const struct mach_header *header, const char *path, struct rebinding *r, int n) {
+    if (!header || !r || n <= 0) return 0;
+    const struct mach_header_64 *mh = (const struct mach_header_64 *)header;
+    if (mh->magic != MH_MAGIC_64) return 0;
+
+    struct symtab_command *symtab = NULL;
+    struct dysymtab_command *dysym = NULL;
+    struct linkedit_data_command *fixcmd = NULL;
+    struct segment_command_64 *linkedit = NULL;
+    struct segment_command_64 *text_seg = NULL;
+    struct segment_command_64 *segs[256];
+    uint32_t nsegs = 0;
+
+    const struct load_command *lc = (const struct load_command *)(mh + 1);
+    for (uint32_t i = 0; i < mh->ncmds; i++) {
+        if (lc->cmdsize == 0) break;
+        if (lc->cmd == LC_SYMTAB) symtab = (struct symtab_command *)lc;
+        else if (lc->cmd == LC_DYSYMTAB) dysym = (struct dysymtab_command *)lc;
+        else if (lc->cmd == LC_DYLD_CHAINED_FIXUPS) fixcmd = (struct linkedit_data_command *)lc;
+        else if (lc->cmd == LC_SEGMENT_64) {
+            struct segment_command_64 *seg = (struct segment_command_64 *)lc;
+            if (nsegs < 256) segs[nsegs++] = seg;
+            if (strcmp(seg->segname, "__LINKEDIT") == 0) linkedit = seg;
+            else if (strcmp(seg->segname, "__TEXT") == 0) text_seg = seg;
+        }
+        lc = (const struct load_command *)((uintptr_t)lc + lc->cmdsize);
+    }
+
+    if (fixcmd) {
+        return rebind_chained(mh, path, fixcmd, linkedit, text_seg, segs, nsegs, r, n);
+    }
+    return rebind_classic(symtab, dysym, linkedit, text_seg, mh, r, n);
+}
+
 int rebind_symbols_image(void *header, intptr_t slide, struct rebinding rebindings[], size_t rebindings_nel) {
     (void)slide;
-    return rebind_one_image((const struct mach_header *)header, rebindings, (int)rebindings_nel);
+    return rebind_one_image((const struct mach_header *)header, NULL, rebindings, (int)rebindings_nel);
 }
 
 int rebind_symbols(struct rebinding rebindings[], size_t rebindings_nel) {
@@ -147,7 +353,7 @@ int rebind_symbols(struct rebinding rebindings[], size_t rebindings_nel) {
         const struct mach_header *mh = _dyld_get_image_header(img);
         if (!mh) continue;
         if (self_header && (const void *)mh == self_header) continue;
-        rebind_one_image(mh, rebindings, (int)rebindings_nel);
+        rebind_one_image(mh, name, rebindings, (int)rebindings_nel);
     }
     return 0;
 }

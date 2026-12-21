@@ -450,14 +450,21 @@ static void install_rebinds(void) {
 // image-added callback, which runs with the dyld lock held).
 static void *rebind_retry_thread(void *arg) {
     (void)arg;
-    for (int i = 0; i < 120; i++) {
-        usleep(150 * 1000);
+    // Wait for UnityFramework to be mapped, then give its initializers time to
+    // finish before we patch its imports (patching during dyld init can crash).
+    for (int i = 0; i < 150; i++) {
+        usleep(100 * 1000);
         cache_self_image();
-        install_rebinds();
         uint32_t n = _dyld_image_count();
+        int found = 0;
         for (uint32_t j = 0; j < n; j++) {
             const char *nm = _dyld_get_image_name(j);
-            if (nm && strstr(nm, "UnityFramework")) return NULL;
+            if (nm && strstr(nm, "UnityFramework")) { found = 1; break; }
+        }
+        if (found) {
+            usleep(500 * 1000);
+            install_rebinds();
+            return NULL;
         }
     }
     return NULL;
